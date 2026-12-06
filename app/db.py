@@ -52,6 +52,22 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 CREATE INDEX IF NOT EXISTS idx_reports_minute_start ON reports (minute_start);
 
+-- Every accepted revision is also kept here. Current evaluation reads the
+-- latest row from `reports`, while a deadline settlement reads this history
+-- to recover the highest revision booked by that instant.
+CREATE TABLE IF NOT EXISTS report_history (
+    gateway_id    TEXT    NOT NULL,
+    minute_start  INTEGER NOT NULL,
+    revision      INTEGER NOT NULL CHECK (revision >= 1),
+    request_count INTEGER NOT NULL CHECK (request_count >= 0),
+    error_count   INTEGER NOT NULL
+                  CHECK (error_count >= 0 AND error_count <= request_count),
+    received_at   TEXT    NOT NULL,
+    PRIMARY KEY (gateway_id, minute_start, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_report_history_received_at
+    ON report_history (gateway_id, minute_start, received_at);
+
 CREATE TABLE IF NOT EXISTS clearances (
     release_id       TEXT    PRIMARY KEY,
     credential       TEXT    NOT NULL UNIQUE,
@@ -127,6 +143,14 @@ class Database:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(_SCHEMA)
+            # Databases created before the history table existed still hold
+            # current rows that deadline settlements may need.
+            connection.execute(
+                "INSERT OR IGNORE INTO report_history "
+                "(gateway_id, minute_start, revision, request_count, error_count, "
+                "received_at) SELECT gateway_id, minute_start, revision, "
+                "request_count, error_count, received_at FROM reports"
+            )
 
     # -- metadata ---------------------------------------------------------
     def ensure_signing_key(self) -> str:
@@ -162,8 +186,9 @@ class Database:
     ) -> tuple[bool, int]:
         """Book a report if ``revision`` is strictly newer than what is stored.
 
-        Returns ``(accepted, stored_revision)``. Equal/older revisions are
-        ignored, keeping retries idempotent.
+        Received ``received_at`` is the booking instant recorded for deadline
+        settlements. Returns ``(accepted, stored_revision)``. Equal/older
+        revisions are ignored, keeping retries idempotent.
         """
 
         if connection is None:
@@ -182,32 +207,46 @@ class Database:
             "SELECT revision FROM reports WHERE gateway_id = ? AND minute_start = ?",
             (gateway_id, minute_start),
         ).fetchone()
-        if row is None:
+        stored_at = to_iso(received_at)
+        if row is None or revision > row["revision"]:
+            if row is None:
+                connection.execute(
+                    "INSERT INTO reports "
+                    "(gateway_id, minute_start, revision, request_count, error_count, "
+                    "received_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        gateway_id,
+                        minute_start,
+                        revision,
+                        request_count,
+                        error_count,
+                        stored_at,
+                    ),
+                )
+            else:
+                connection.execute(
+                    "UPDATE reports SET revision = ?, request_count = ?, error_count = ?, "
+                    "received_at = ? WHERE gateway_id = ? AND minute_start = ?",
+                    (
+                        revision,
+                        request_count,
+                        error_count,
+                        stored_at,
+                        gateway_id,
+                        minute_start,
+                    ),
+                )
             connection.execute(
-                "INSERT INTO reports "
-                "(gateway_id, minute_start, revision, request_count, error_count, received_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO report_history "
+                "(gateway_id, minute_start, revision, request_count, error_count, "
+                "received_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     gateway_id,
                     minute_start,
                     revision,
                     request_count,
                     error_count,
-                    to_iso(received_at),
-                ),
-            )
-            return True, revision
-        if revision > row["revision"]:
-            connection.execute(
-                "UPDATE reports SET revision = ?, request_count = ?, error_count = ?, "
-                "received_at = ? WHERE gateway_id = ? AND minute_start = ?",
-                (
-                    revision,
-                    request_count,
-                    error_count,
-                    to_iso(received_at),
-                    gateway_id,
-                    minute_start,
+                    stored_at,
                 ),
             )
             return True, revision
@@ -218,17 +257,42 @@ class Database:
         minutes: Sequence[int],
         gateway_ids: Sequence[str],
         connection: sqlite3.Connection | None = None,
+        *,
+        received_before: datetime | None = None,
     ) -> list[ReportRecord]:
+        """Return report rows for the given slots.
+
+        Without ``received_before`` this returns the currently stored (latest)
+        revision per slot. With ``received_before`` it returns the highest
+        revision per slot booked at or before that instant, drawn from the
+        revision history; a later overwrite cannot hide an earlier revision.
+        """
+
         if not minutes or not gateway_ids:
             return []
         minute_placeholders = ",".join("?" for _ in minutes)
         gateway_placeholders = ",".join("?" for _ in gateway_ids)
-        sql = (
-            "SELECT gateway_id, minute_start, revision, request_count, error_count, received_at "
-            f"FROM reports WHERE minute_start IN ({minute_placeholders}) "
-            f"AND gateway_id IN ({gateway_placeholders})"
-        )
-        params = [*minutes, *gateway_ids]
+        params: list = [*minutes, *gateway_ids]
+        if received_before is None:
+            sql = (
+                "SELECT gateway_id, minute_start, revision, request_count, error_count, "
+                f"received_at FROM reports WHERE minute_start IN ({minute_placeholders}) "
+                f"AND gateway_id IN ({gateway_placeholders})"
+            )
+        else:
+            cutoff = to_iso(received_before)
+            sql = (
+                "SELECT gateway_id, minute_start, revision, request_count, error_count, "
+                "received_at FROM ("
+                "  SELECT *, ROW_NUMBER() OVER ("
+                "    PARTITION BY gateway_id, minute_start ORDER BY revision DESC"
+                "  ) AS rn FROM report_history"
+                f"  WHERE minute_start IN ({minute_placeholders})"
+                f"  AND gateway_id IN ({gateway_placeholders})"
+                "  AND received_at <= ?"
+                ") WHERE rn = 1"
+            )
+            params.append(cutoff)
         if connection is None:
             with self._connection() as conn:
                 rows = conn.execute(sql, params).fetchall()
@@ -250,6 +314,10 @@ class Database:
         with self._connection() as connection:
             cursor = connection.execute(
                 "DELETE FROM reports WHERE minute_start < ?", (older_than_minute_start,)
+            )
+            connection.execute(
+                "DELETE FROM report_history WHERE minute_start < ?",
+                (older_than_minute_start,),
             )
             return cursor.rowcount
 

@@ -85,12 +85,18 @@ def evaluate(
     max_error_ratio: Decimal,
     gateway_ids: Sequence[str],
     rows: Sequence[ReportRecord],
+    received_before: datetime | None = None,
 ) -> Evaluation:
     """Apply the release rule to reports stored for a fixed window.
 
     All (gateway, minute) pairs must be present, the aggregate request count
     must be positive, and the combined 5xx ratio across both gateways must not
     exceed ``max_error_ratio``.
+
+    ``received_before`` optionally caps which reports count: reports booked
+    after that instant are invisible. Expired applications use it to settle
+    against exactly the data that was booked by their deadline, so a backfill
+    arriving after the deadline can never turn a timeout into a grant.
     """
 
     minutes = tuple(minutes)
@@ -99,6 +105,8 @@ def evaluate(
     chosen: dict[tuple[str, int], ReportRecord] = {}
     for row in rows:
         if row.minute_start not in minute_set or row.gateway_id not in gateway_ids:
+            continue
+        if received_before is not None and row.received_at > received_before:
             continue
         key = (row.gateway_id, row.minute_start)
         existing = chosen.get(key)

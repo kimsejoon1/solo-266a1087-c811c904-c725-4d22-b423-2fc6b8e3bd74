@@ -158,3 +158,65 @@ def test_rows_outside_window_are_ignored():
     )
     assert result.ok
     assert len(result.gateway_minutes) == 10
+
+
+def test_received_before_excludes_late_backfill():
+    now = datetime(2026, 12, 6, 14, 30, 0, tzinfo=timezone.utc)
+    minutes = last_complete_minutes(now, 5)
+    deadline = now + timedelta(seconds=10)
+    received = now
+    rows = _rows(minutes)
+    # Drop one slot entirely; it is backfilled only after the deadline.
+    removed = next(r for r in rows if r.gateway_id == "gateway-b")
+    rows = [r for r in rows if r is not removed]
+    rows.append(
+        ReportRecord(
+            "gateway-b",
+            removed.minute_start,
+            2,
+            100,
+            0,
+            deadline + timedelta(seconds=1),
+        )
+    )
+
+    after_deadline = evaluate(
+        minutes=minutes,
+        max_error_ratio=Decimal("0.05"),
+        gateway_ids=("gateway-a", "gateway-b"),
+        rows=rows,
+        received_before=deadline,
+    )
+    assert not after_deadline.ok
+    assert after_deadline.reason == "missing_reports"
+    assert f"gateway-b@{iso_minute(removed.minute_start)}" in after_deadline.missing_reports
+
+    # Without the cutoff the backfilled report completes the window.
+    uncapped = evaluate(
+        minutes=minutes,
+        max_error_ratio=Decimal("0.05"),
+        gateway_ids=("gateway-a", "gateway-b"),
+        rows=rows,
+    )
+    assert uncapped.ok
+
+
+def test_received_before_keeps_reports_booked_by_deadline():
+    now = datetime(2026, 12, 6, 14, 30, 0, tzinfo=timezone.utc)
+    minutes = last_complete_minutes(now, 5)
+    deadline = now + timedelta(seconds=10)
+    rows = _rows(minutes, requests=100, errors=1)
+    # Every report was booked before the deadline; the cutoff keeps them all.
+    rows = [
+        ReportRecord(r.gateway_id, r.minute_start, r.revision, r.request_count, r.error_count, deadline)
+        for r in rows
+    ]
+    result = evaluate(
+        minutes=minutes,
+        max_error_ratio=Decimal("0.05"),
+        gateway_ids=("gateway-a", "gateway-b"),
+        rows=rows,
+        received_before=deadline,
+    )
+    assert result.ok
+    assert len(result.gateway_minutes) == 10

@@ -196,3 +196,251 @@ def test_prune_drops_reports_older_than_retention(service, clock):
         errors=0,
     )
     assert service.db.fetch_reports([old_minute], ["gateway-a"]) == []
+
+
+def test_backfill_before_deadline_grants(service, clock):
+    """A report that arrives while the application is still waiting counts."""
+
+    minutes = last_complete_minutes(clock.now(), 5)
+    missing_slot = ("gateway-b", minutes[0])
+    _seed(service, clock, skip={missing_slot})
+
+    first_poll = True
+
+    def backfill_on_first_poll(seconds):
+        nonlocal first_poll
+        # Sleep first so the report lands one poll interval after arrival,
+        # which is unambiguously inside the wait budget.
+        clock.advance(seconds)
+        if first_poll:
+            first_poll = False
+            service.ingest(
+                gateway_id="gateway-b",
+                minute=datetime_from_epoch(minutes[0]),
+                revision=1,
+                requests=100,
+                errors=0,
+            )
+
+    service.sleep = backfill_on_first_poll
+    outcome = service.request_clearance(release_id="rel-within", wait_seconds=10)
+    assert outcome.granted, outcome.detail
+    assert outcome.outcome == "granted"
+    # The fixed window is unchanged by the wait.
+    assert outcome.clearance["window_start"] == minutes[0]
+    assert outcome.clearance["window_end"] == minutes[-1]
+
+
+def test_backfill_after_deadline_cannot_upgrade_the_expired_application(service, clock):
+    """An application that timed out keeps its timeout result.
+
+    The backfill arrives after the deadline, so it must not retroactively issue
+    a credential for that application; CI has to apply again.
+    """
+
+    minutes = last_complete_minutes(clock.now(), 5)
+    missing_slot = ("gateway-b", minutes[-1])
+    _seed(service, clock, skip={missing_slot})
+
+    def backfill_after_deadline(seconds):
+        # Overshoot the 1s budget: the report is booked after the deadline,
+        # like a gateway that answers only after CI stopped waiting.
+        clock.advance(2.0)
+        service.ingest(
+            gateway_id="gateway-b",
+            minute=datetime_from_epoch(missing_slot[1]),
+            revision=1,
+            requests=100,
+            errors=0,
+        )
+
+    service.sleep = backfill_after_deadline
+    expired = service.request_clearance(release_id="rel-late-ci", wait_seconds=1)
+    assert not expired.granted
+    assert expired.outcome == "timeout"
+    assert expired.evaluation.reason == "missing_reports"
+    # The report was stored (it is usable by later applications), but the
+    # expired application is settled against deadline-time data only and no
+    # credential was written for it.
+    assert service.db.fetch_reports([minutes[-1]], ["gateway-b"])
+    assert service.get_clearance("rel-late-ci") is None
+
+    # CI re-checks with a fresh application. The data is complete now, so the
+    # new application issues the first (and only) credential for this release.
+    fresh = service.request_clearance(release_id="rel-late-ci", wait_seconds=0)
+    assert fresh.granted and fresh.outcome == "granted"
+    credential = fresh.clearance["credential"]
+    assert fresh.clearance["window_start"] == minutes[0]
+    assert fresh.clearance["window_end"] == minutes[-1]
+
+    # The same release number only ever recognises the first credential.
+    replay = service.request_clearance(release_id="rel-late-ci", wait_seconds=1)
+    assert replay.outcome == "existing"
+    assert replay.clearance["credential"] == credential
+
+
+def test_timeout_then_same_release_id_reapply_after_backfill(service, clock):
+    """A second application for the same release id re-runs with a new deadline."""
+    minutes = last_complete_minutes(clock.now(), 5)
+    missing_slot = ("gateway-b", minutes[-1])
+    _seed(service, clock, skip={missing_slot})
+    first = service.request_clearance(release_id="rel-retry", wait_seconds=0.5)
+    assert first.outcome == "timeout"
+
+    service.ingest(
+        gateway_id="gateway-b",
+        minute=datetime_from_epoch(missing_slot[1]),
+        revision=1,
+        requests=100,
+        errors=0,
+    )
+    second = service.request_clearance(release_id="rel-retry", wait_seconds=0.5)
+    assert second.granted and second.outcome == "granted"
+    credential = second.clearance["credential"]
+
+    # First credential for a release id wins; replays return it, never a new one.
+    third = service.request_clearance(release_id="rel-retry")
+    assert third.outcome == "existing"
+    assert third.clearance["credential"] == credential
+
+
+def test_wait_signs_highest_revision_booked_by_deadline(service, clock):
+    """A correction received during the wait, before the deadline, is signed."""
+
+    minutes = last_complete_minutes(clock.now(), 5)
+    missing_slot = ("gateway-b", minutes[0])
+    _seed(service, clock, skip={missing_slot})
+
+    first_poll = True
+
+    def fill_and_correct(seconds):
+        nonlocal first_poll
+        clock.advance(seconds)
+        if first_poll:
+            first_poll = False
+            service.ingest(
+                gateway_id="gateway-b",
+                minute=datetime_from_epoch(minutes[0]),
+                revision=1,
+                requests=100,
+                errors=0,
+            )
+            service.ingest(
+                gateway_id="gateway-a",
+                minute=datetime_from_epoch(minutes[2]),
+                revision=9,
+                requests=100,
+                errors=0,
+            )
+
+    service.sleep = fill_and_correct
+    outcome = service.request_clearance(release_id="rel-wait-rev", wait_seconds=10)
+    assert outcome.granted, outcome.detail
+    assert outcome.clearance["revisions"]["gateway-a"][iso_minute(minutes[2])] == 9
+    assert outcome.clearance["revisions"]["gateway-b"][iso_minute(minutes[0])] == 1
+
+
+def test_grant_signs_only_revisions_booked_by_deadline(service, clock):
+    """A higher revision booked after the deadline is not written into the credential."""
+
+    minutes = _seed(service, clock, errors=0)
+    deadline_at = clock.now()
+    # This correction is booked after the cutoff and must not be signed.
+    service.ingest(
+        gateway_id="gateway-a",
+        minute=datetime_from_epoch(minutes[2]),
+        revision=9,
+        requests=10,
+        errors=0,
+        received_at=deadline_at + timedelta(seconds=5),
+    )
+    granted = service._grant(
+        "rel-cutoff-sign", minutes, received_before=deadline_at
+    )
+    assert granted is not None
+    # The revision booked by the deadline (1) is signed, not the late one.
+    assert granted.clearance["revisions"]["gateway-a"][iso_minute(minutes[2])] == 1
+
+
+# -- async (event-loop) waiting ------------------------------------------
+def _async_service(settings, database, clock, *, on_sleep=None):
+    import asyncio
+
+    async def async_sleep(seconds):
+        if on_sleep is not None:
+            on_sleep(seconds)
+        clock.advance(seconds)
+        # Yield so other coroutines progress between polls.
+        await asyncio.sleep(0)
+
+    return ClearanceService(
+        settings,
+        database,
+        clock=clock.now,
+        monotonic=clock.monotonic,
+        sleep=clock.advance,
+        async_sleep=async_sleep,
+    )
+
+
+def test_async_wait_grants_when_backfill_arrives_within_deadline(settings, database, clock):
+    import asyncio
+
+    minutes = last_complete_minutes(clock.now(), 5)
+    missing_slot = ("gateway-b", minutes[-1])
+    service = _async_service(settings, database, clock)
+    _seed(service, clock, skip={missing_slot})
+
+    filled = {"done": False}
+
+    def fill(seconds):
+        if not filled["done"]:
+            filled["done"] = True
+            service.ingest(
+                gateway_id="gateway-b",
+                minute=datetime_from_epoch(missing_slot[1]),
+                revision=1,
+                requests=100,
+                errors=0,
+            )
+
+    service = _async_service(settings, database, clock, on_sleep=fill)
+    outcome = asyncio.run(
+        service.request_clearance_async(release_id="rel-async", wait_seconds=10)
+    )
+    assert outcome.granted and outcome.outcome == "granted"
+
+
+def test_async_wait_times_out_and_ignores_post_deadline_backfill(settings, database, clock):
+    import asyncio
+
+    minutes = last_complete_minutes(clock.now(), 5)
+    missing_slot = ("gateway-b", minutes[-1])
+    service = _async_service(settings, database, clock)
+    _seed(service, clock, skip={missing_slot})
+    deadline_at = clock.now() + timedelta(seconds=1)
+
+    # The backfill is booked with an explicit post-deadline timestamp, so this
+    # is unambiguous regardless of when the poll loop gets around to it.
+    calls = {"n": 0}
+
+    def fill_after_deadline(seconds):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            return
+        service.ingest(
+            gateway_id="gateway-b",
+            minute=datetime_from_epoch(missing_slot[1]),
+            revision=1,
+            requests=100,
+            errors=0,
+            received_at=deadline_at + timedelta(seconds=1),
+        )
+
+    service = _async_service(settings, database, clock, on_sleep=fill_after_deadline)
+    outcome = asyncio.run(
+        service.request_clearance_async(release_id="rel-async-timeout", wait_seconds=1)
+    )
+    assert not outcome.granted
+    assert outcome.outcome == "timeout"
+    assert service.get_clearance("rel-async-timeout") is None

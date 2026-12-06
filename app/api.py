@@ -233,12 +233,14 @@ def submit_report(payload: ReportIn, service: ServiceDep) -> ReportAccepted:
         409: {"description": "Denied: missing reports, no traffic, or 5xx ratio too high"},
     },
 )
-def apply_clearance(
+async def apply_clearance(
     payload: ClearanceIn,
     service: ServiceDep,
     response: Response,
 ) -> ClearanceOut:
-    outcome = service.request_clearance(
+    # Async on purpose: waiting for late reports must not occupy a worker
+    # thread, otherwise a burst of CI applications starves report ingestion.
+    outcome = await service.request_clearance_async(
         release_id=payload.release_id, wait_seconds=payload.wait_seconds
     )
     response.status_code = outcome.http_status

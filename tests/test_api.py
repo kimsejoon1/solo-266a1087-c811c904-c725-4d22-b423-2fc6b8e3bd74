@@ -16,11 +16,28 @@ def api(tmp_path, clock, settings):
     db = Database(str(tmp_path / "api.db"), settings.sqlite_busy_timeout_ms)
     db.initialize()
     service = ClearanceService(
-        settings, db, clock=clock.now, monotonic=clock.monotonic, sleep=clock.advance
+        settings,
+        db,
+        clock=clock.now,
+        monotonic=clock.monotonic,
+        sleep=clock.advance,
+        # The endpoint waits on the event loop; advancing the fake clock here
+        # keeps API-level waits fast and deterministic.
+        async_sleep=_advance_async(clock),
     )
     app = create_app(settings, service=service)
     with TestClient(app) as client:
         yield client, clock, service
+
+
+def _advance_async(clock):
+    import asyncio
+
+    async def advance(seconds):
+        clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    return advance
 
 
 def _minute(clock, offset=-1):
@@ -210,3 +227,97 @@ def test_concurrent_requests_only_one_credential(tmp_path, settings, clock):
 
     stored = seed_svc.get_clearance("race")
     assert stored["credential"] == credentials.pop()
+
+
+def test_many_waiting_applications_do_not_block_report_ingestion(tmp_path, settings, clock):
+    """Regression: 40+ CI applications waiting must not starve the threadpool.
+
+    The clearance endpoint waits on the event loop, so even more waiters than
+    worker threads must leave the API able to accept the late report that
+    completes each window. Before the fix the backfill POST queued behind the
+    waiters and every application timed out.
+    """
+
+    import asyncio
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+
+    db_path = str(tmp_path / "ingest-race.db")
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.remove(db_path + suffix)
+        except FileNotFoundError:
+            pass
+    db = Database(db_path, settings.sqlite_busy_timeout_ms)
+    db.initialize()
+    # Real time here: this test exercises scheduling, not the waiting clock.
+    live_settings = Settings(
+        database_path=settings.database_path,
+        max_error_ratio=settings.max_error_ratio,
+        max_wait_seconds=5.0,
+        poll_interval_seconds=0.01,
+    )
+    service = ClearanceService(live_settings, db)
+    app = create_app(live_settings, service=service)
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                base = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+                slots = [
+                    (base - timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:00Z")
+                    for i in range(5, 0, -1)
+                ]
+                missing = slots[-1]
+                for gateway in settings.gateway_ids:
+                    for slot in slots:
+                        if gateway == "gateway-b" and slot == missing:
+                            continue
+                        response = await client.post(
+                            "/api/v1/reports",
+                            json={
+                                "gateway_id": gateway,
+                                "minute": slot,
+                                "revision": 1,
+                                "requests": 100,
+                                "errors5xx": 0,
+                            },
+                        )
+                        assert response.status_code == 202, response.text
+
+                async def backfill():
+                    await asyncio.sleep(0)
+                    return await client.post(
+                        "/api/v1/reports",
+                        json={
+                            "gateway_id": "gateway-b",
+                            "minute": missing,
+                            "revision": 1,
+                            "requests": 100,
+                            "errors5xx": 0,
+                        },
+                    )
+
+                backfill_task = asyncio.create_task(backfill())
+                waiters = [
+                    client.post(
+                        "/api/v1/clearances",
+                        json={"release_id": f"ci-{i}", "wait_seconds": 5},
+                    )
+                    for i in range(50)
+                ]
+                responses = await asyncio.gather(*waiters)
+                backfill_response = await backfill_task
+                return responses, backfill_response
+
+    responses, backfill_response = asyncio.run(scenario())
+    assert backfill_response.status_code == 202, backfill_response.text
+    outcomes = [r.json()["outcome"] for r in responses]
+    # Every application waited past the backfill and was granted; none timed out.
+    assert outcomes.count("granted") == 50, outcomes
+    assert "timeout" not in outcomes
